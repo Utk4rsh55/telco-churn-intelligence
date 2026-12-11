@@ -1,0 +1,238 @@
+{
+  "dataset": "data/raw/WA_Fn-UseC_-Telco-Customer-Churn.csv",
+  "split": {
+    "train_rows": 5634,
+    "test_rows": 1409,
+    "test_size": 0.2,
+    "stratified": true,
+    "random_state": 42,
+    "train_positive_rate": 0.2654,
+    "test_positive_rate": 0.2654
+  },
+  "cost_matrix": {
+    "missed_churner_cost": 65.0,
+    "retention_offer_cost": 15.0,
+    "formula": "65 * FN + 15 * (TP + FP)"
+  },
+  "selection_criterion": "highest_5fold_cv_mean_roc_auc",
+  "selected_model": "LogisticRegression",
+  "optimal_threshold": 0.51,
+  "roc_auc": 0.8414,
+  "pr_auc": 0.6319,
+  "f1": 0.6159,
+  "precision": 0.5096,
+  "recall": 0.7781,
+  "test_total_cost": 13960.0,
+  "test_avg_cost_per_customer": 9.9077,
+  "cv_results": {
+    "LogisticRegression": {
+      "cv_folds": 5,
+      "mean_roc_auc": 0.8454,
+      "std_roc_auc": 0.0124,
+      "mean_pr_auc": 0.6578,
+      "std_pr_auc": 0.0191,
+      "mean_f1_at_0_5": 0.6279,
+      "mean_precision_at_0_5": 0.5172,
+      "mean_recall_at_0_5": 0.7993,
+      "optimal_threshold": 0.51,
+      "oof_at_default_0_5": {
+        "threshold": 0.5,
+        "roc_auc": 0.8449,
+        "pr_auc": 0.6541,
+        "f1": 0.628,
+        "precision": 0.5171,
+        "recall": 0.7993,
+        "tn": 3023,
+        "fp": 1116,
+        "fn": 300,
+        "tp": 1195,
+        "total_cost": 54165.0,
+        "avg_cost_per_customer": 9.614
+      },
+      "oof_at_optimal_threshold": {
+        "threshold": 0.51,
+        "roc_auc": 0.8449,
+        "pr_auc": 0.6541,
+        "f1": 0.6319,
+        "precision": 0.5248,
+        "recall": 0.794,
+        "tn": 3064,
+        "fp": 1075,
+        "fn": 308,
+        "tp": 1187,
+        "total_cost": 53950.0,
+        "avg_cost_per_customer": 9.5758
+      }
+    },
+    "RandomForestClassifier": {
+      "cv_folds": 5,
+      "mean_roc_auc": 0.8274,
+      "std_roc_auc": 0.0094,
+      "mean_pr_auc": 0.6164,
+      "std_pr_auc": 0.0312,
+      "mean_f1_at_0_5": 0.6097,
+      "mean_precision_at_0_5": 0.5706,
+      "mean_recall_at_0_5": 0.6549,
+      "optimal_threshold": 0.305,
+      "oof_at_default_0_5": {
+        "threshold": 0.5,
+        "roc_auc": 0.8272,
+        "pr_auc": 0.6138,
+        "f1": 0.61,
+        "precision": 0.5708,
+        "recall": 0.6548,
+        "tn": 3403,
+        "fp": 736,
+        "fn": 516,
+        "tp": 979,
+        "total_cost": 59265.0,
+        "avg_cost_per_customer": 10.5192
+      },
+      "oof_at_optimal_threshold": {
+        "threshold": 0.305,
+        "roc_auc": 0.8272,
+        "pr_auc": 0.6138,
+        "f1": 0.6031,
+        "precision": 0.4699,
+        "recall": 0.8415,
+        "tn": 2720,
+        "fp": 1419,
+        "fn": 237,
+        "tp": 1258,
+        "total_cost": 55560.0,
+        "avg_cost_per_customer": 9.8616
+      }
+    },
+    "XGBClassifier": {
+      "cv_folds": 5,
+      "mean_roc_auc": 0.8447,
+      "std_roc_auc": 0.0088,
+      "mean_pr_auc": 0.6631,
+      "std_pr_auc": 0.0187,
+      "mean_f1_at_0_5": 0.6302,
+      "mean_precision_at_0_5": 0.5325,
+      "mean_recall_at_0_5": 0.7719,
+      "optimal_threshold": 0.425,
+      "oof_at_default_0_5": {
+        "threshold": 0.5,
+        "roc_auc": 0.8442,
+        "pr_auc": 0.6587,
+        "f1": 0.6303,
+        "precision": 0.5325,
+        "recall": 0.7719,
+        "tn": 3126,
+        "fp": 1013,
+        "fn": 341,
+        "tp": 1154,
+        "total_cost": 54670.0,
+        "avg_cost_per_customer": 9.7036
+      },
+      "oof_at_optimal_threshold": {
+        "threshold": 0.425,
+        "roc_auc": 0.8442,
+        "pr_auc": 0.6587,
+        "f1": 0.6218,
+        "precision": 0.5002,
+        "recall": 0.8214,
+        "tn": 2912,
+        "fp": 1227,
+        "fn": 267,
+        "tp": 1228,
+        "total_cost": 54180.0,
+        "avg_cost_per_customer": 9.6166
+      }
+    }
+  },
+  "test_results": {
+    "LogisticRegression": {
+      "at_default_0_5": {
+        "threshold": 0.5,
+        "roc_auc": 0.8414,
+        "pr_auc": 0.6319,
+        "f1": 0.6143,
+        "precision": 0.5052,
+        "recall": 0.7834,
+        "tn": 748,
+        "fp": 287,
+        "fn": 81,
+        "tp": 293,
+        "total_cost": 13965.0,
+        "avg_cost_per_customer": 9.9113
+      },
+      "at_optimal_threshold": {
+        "threshold": 0.51,
+        "roc_auc": 0.8414,
+        "pr_auc": 0.6319,
+        "f1": 0.6159,
+        "precision": 0.5096,
+        "recall": 0.7781,
+        "tn": 755,
+        "fp": 280,
+        "fn": 83,
+        "tp": 291,
+        "total_cost": 13960.0,
+        "avg_cost_per_customer": 9.9077
+      }
+    },
+    "RandomForestClassifier": {
+      "at_default_0_5": {
+        "threshold": 0.5,
+        "roc_auc": 0.8265,
+        "pr_auc": 0.6192,
+        "f1": 0.5978,
+        "precision": 0.5535,
+        "recall": 0.6497,
+        "tn": 839,
+        "fp": 196,
+        "fn": 131,
+        "tp": 243,
+        "total_cost": 15100.0,
+        "avg_cost_per_customer": 10.7168
+      },
+      "at_optimal_threshold": {
+        "threshold": 0.305,
+        "roc_auc": 0.8265,
+        "pr_auc": 0.6192,
+        "f1": 0.6071,
+        "precision": 0.4738,
+        "recall": 0.8449,
+        "tn": 684,
+        "fp": 351,
+        "fn": 58,
+        "tp": 316,
+        "total_cost": 13775.0,
+        "avg_cost_per_customer": 9.7764
+      }
+    },
+    "XGBClassifier": {
+      "at_default_0_5": {
+        "threshold": 0.5,
+        "roc_auc": 0.8454,
+        "pr_auc": 0.6609,
+        "f1": 0.6275,
+        "precision": 0.5222,
+        "recall": 0.7861,
+        "tn": 766,
+        "fp": 269,
+        "fn": 80,
+        "tp": 294,
+        "total_cost": 13645.0,
+        "avg_cost_per_customer": 9.6842
+      },
+      "at_optimal_threshold": {
+        "threshold": 0.425,
+        "roc_auc": 0.8454,
+        "pr_auc": 0.6609,
+        "f1": 0.6203,
+        "precision": 0.4937,
+        "recall": 0.8342,
+        "tn": 715,
+        "fp": 320,
+        "fn": 62,
+        "tp": 312,
+        "total_cost": 13510.0,
+        "avg_cost_per_customer": 9.5884
+      }
+    }
+  }
+}
