@@ -1,13 +1,14 @@
-# Telco Customer Churn Prediction & Retention Optimizer
+# Telco Customer Churn & Retention Intelligence
 
-End-to-end customer churn prediction, business-cost threshold optimization, and SHAP explainability pipeline built on the Telco Customer Churn dataset (`data/raw/WA_Fn-UseC_-Telco-Customer-Churn.csv`, 7,043 customers, 26.54% churn rate).
+End-to-end customer churn prediction, business-cost threshold optimization, SHAP explainability, and interactive 3D Customer Risk Universe built on the Telco Customer Churn dataset (`data/raw/WA_Fn-UseC_-Telco-Customer-Churn.csv`, 7,043 customers, 26.54% churn rate) and deployed with Streamlit.
 
 ## Repository Structure
 
 ```text
-├── GEMINI.md                  # Project architecture & modeling rules
-├── README.md                  # Setup, modeling summary, and deployment guide
-├── requirements.txt           # Pinned Python dependencies from .venv
+├── .streamlit/
+│   └── config.toml            # Clean light theme & headless server config
+├── README.md                  # Architecture, metrics summary, and deployment guide
+├── requirements.txt           # Pinned Python dependencies for Streamlit Cloud & local runs
 ├── data/
 │   └── raw/
 │       └── WA_Fn-UseC_-Telco-Customer-Churn.csv
@@ -16,16 +17,12 @@ End-to-end customer churn prediction, business-cost threshold optimization, and 
 │   └── metrics.json           # 5-fold CV, held-out test metrics, and cost threshold results
 ├── src/
 │   ├── features.py            # Stateless data hygiene & domain feature engineering
-│   ├── pipeline.py            # ColumnTransformer, Pipeline builder, stratified split loader
+│   ├── pipeline.py            # ColumnTransformer, Pipeline builder, split & 3D PCA/K-Means clustering
 │   └── train.py               # 5-fold CV comparison, cost threshold tuning, model export
 ├── app/
-│   └── streamlit_app.py       # Fallback 3-tab Streamlit UI with SHAP explainability & cost simulator
-├── api/
-│   └── main.py                # FastAPI backend (predictions, 3D universe, batch CSV, diagnostics, feedback)
-├── frontend/                  # React + Vite + TypeScript + Tailwind + Three.js interactive web UI
+│   └── streamlit_app.py       # 4-tab Streamlit UI with SHAP drivers, cost simulator & 3D Risk Universe
 └── tests/
-    ├── test_pipeline.py       # ML pipeline, SHAP, and Streamlit helper tests (pytest)
-    └── test_api.py            # FastAPI endpoint integration tests (pytest)
+    └── test_pipeline.py       # Unit & integration tests (pytest)
 ```
 
 ## Pipeline Architecture & Data Hygiene
@@ -41,8 +38,9 @@ End-to-end customer churn prediction, business-cost threshold optimization, and 
    - `charge_delta`: `MonthlyCharges - avg_monthly_spend` (captures recent bill increases or decreases relative to historical average).
    - `addon_service_count`: Count (`0`–`6`) of active (`"Yes"`) internet add-on services across `OnlineSecurity`, `OnlineBackup`, `DeviceProtection`, `TechSupport`, `StreamingTV`, and `StreamingMovies`.
    - `is_auto_pay`: Binary flag (`1` for `Bank transfer (automatic)` or `Credit card (automatic)`, else `0`).
-4. **Preprocessing & Model Pipeline (`src/pipeline.py`)**
+4. **Preprocessing, Modeling & 3D Clustering (`src/pipeline.py`)**
    - `TelcoFeatureEngineer` → `ColumnTransformer` (`SimpleImputer(strategy="median")` + `StandardScaler()` for numeric features; `SimpleImputer(strategy="most_frequent")` + `OneHotEncoder(handle_unknown="ignore", sparse_output=False)` for categorical features) → classifier.
+   - `cluster_customer_universe` & `project_customer_to_universe` segment customers via `PCA(n_components=2)` + `KMeans(n_clusters=4, random_state=42)` for interactive 3D exploration in Plotly.
 
 ## Business Cost Threshold Tuning
 
@@ -75,6 +73,13 @@ For the selected `LogisticRegression` model, threshold optimization selects `0.5
 
 > **Selected model:** `LogisticRegression` (chosen by highest 5-fold CV mean ROC-AUC = `0.8454`, without peeking at the held-out test set). Baseline at `0.50` threshold on the test set: `F1 = 0.6143`, `Precision = 0.5052`, `Recall = 0.7834`, `Cost = \$13,965.00`; final tuned threshold (`0.5100`): `F1 = 0.6159`, `Precision = 0.5096`, `Recall = 0.7781`, `Cost = \$13,960.00`.
 
+## Streamlit Application Tabs (`app/streamlit_app.py`)
+
+1. **Single Customer Churn Risk & Drivers** — Interactive profile builder with churn probability, risk tier, tailored retention actions, and SHAP explanations (`LinearExplainer` or `TreeExplainer`).
+2. **Batch CSV Upload & Predictions** — Bulk CSV scoring, at-risk summary KPIs, and downloadable `churn_predictions.csv`.
+3. **Model Metrics & Interactive Cost Simulator** — 5-fold CV and held-out test benchmarks plus live business-cost sensitivity curve across thresholds.
+4. **3D Risk Universe** — Interactive Plotly `Scatter3d` visualization with K-Means customer clusters, translucent 3D cluster envelopes, labeled centroids, projection toggle (`Clustered Behavioral Space (PCA + K-Means)` vs. `Tenure × Monthly Charges × Risk`), and live Tab 1 customer diamond marker.
+
 ## Local Setup & Run Commands
 
 ### 1. Create virtual environment & install dependencies
@@ -94,33 +99,17 @@ Generates `models/churn_pipeline.joblib` and `models/metrics.json`.
 .venv\Scripts\pytest -v
 ```
 
-### 4. Launch the 3D Telco Customer Churn & Retention Intelligence Platform (FastAPI + React)
-Start the FastAPI backend (port `8000`):
-```powershell
-.venv\Scripts\uvicorn api.main:app --reload --port 8000
-```
-
-In a second terminal, install frontend dependencies (first time only) and start Vite (port `5173`):
-```powershell
-npm --prefix frontend install
-npm --prefix frontend run dev
-```
-
-### 5. Launch the Streamlit fallback app
+### 4. Launch the Streamlit application
 ```powershell
 .venv\Scripts\streamlit run app/streamlit_app.py
 ```
-Includes three tabs:
-1. **Single Customer Churn Risk & Drivers** (probability, risk tier, retention recommendation, and SHAP drivers via `LinearExplainer` or `TreeExplainer`).
-2. **Batch CSV Upload & Predictions** (bulk scoring and downloadable `churn_predictions.csv`).
-3. **Model Metrics & Interactive Business Cost Threshold Simulator** (CV/test tables and live threshold/cost sensitivity curve).
 
 ## Deploying to Streamlit Community Cloud
 
-1. Push the repository to GitHub (make sure `.venv/` stays ignored via `.gitignore`, and commit `app/streamlit_app.py`, `src/`, `models/churn_pipeline.joblib`, `models/metrics.json`, `requirements.txt`, and `data/raw/WA_Fn-UseC_-Telco-Customer-Churn.csv` so the SHAP background sample and interactive simulator are available).
+1. Push the repository to GitHub (`.venv/` and local environment files remain ignored via `.gitignore`; ensure `.streamlit/config.toml`, `app/streamlit_app.py`, `src/`, `models/churn_pipeline.joblib`, `models/metrics.json`, `requirements.txt`, and `data/raw/WA_Fn-UseC_-Telco-Customer-Churn.csv` are committed).
 2. Sign in to [Streamlit Community Cloud](https://share.streamlit.io/) and click **Create app** → **Deploy a public/private app from GitHub**.
 3. Select your repository and branch, and set **Main file path** to:
    ```text
    app/streamlit_app.py
    ```
-4. Confirm `requirements.txt` is detected at the repository root (note: select a compatible Python version matching the pinned packages, or relax exact patch pins if deploying on an older Python runtime) and click **Deploy**.
+4. Confirm `requirements.txt` is detected at the repository root and click **Deploy**.

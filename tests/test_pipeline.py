@@ -17,7 +17,14 @@ import pytest
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
 
-from app.streamlit_app import classify_risk_and_action, compute_shap_drivers
+from app.streamlit_app import (
+    build_3d_universe_figure,
+    classify_risk_and_action,
+    compute_shap_drivers,
+    load_3d_universe_bundle,
+    load_3d_universe_data,
+)
+from src.pipeline import project_customer_to_universe
 
 from src.features import (
     ENGINEERED_FEATURES,
@@ -294,3 +301,90 @@ def test_classify_risk_and_action() -> None:
     low_risk, low_action = classify_risk_and_action(0.12, 0.51, high_row)
     assert low_risk == "Low Risk"
     assert "$0" in low_action
+
+
+def test_streamlit_3d_universe_builder() -> None:
+    pipeline_path = Path("models/churn_pipeline.joblib")
+    if not pipeline_path.exists() or not DEFAULT_DATA_PATH.exists():
+        pytest.skip("Saved model or dataset not present")
+
+    pipeline = joblib.load(pipeline_path)
+    universe_df = load_3d_universe_data(
+        pipeline,
+        optimal_threshold=0.51,
+        data_path=DEFAULT_DATA_PATH,
+        sample_size=60,
+    )
+    assert universe_df is not None
+    assert len(universe_df) == 60
+    assert {"tenure", "MonthlyCharges", "churn_probability", "risk_tier"} <= set(universe_df.columns)
+
+    current_customer = {
+        "tenure": 2,
+        "MonthlyCharges": 95.5,
+        "Contract": "Month-to-month",
+    }
+    fig = build_3d_universe_figure(
+        universe_df,
+        optimal_threshold=0.51,
+        current_customer=current_customer,
+        current_prob=0.82,
+        current_risk="High Risk",
+    )
+    trace_names = [trace.name for trace in fig.data]
+    assert "Current Customer (Tab 1)" in trace_names
+    current_trace = next(t for t in fig.data if t.name == "Current Customer (Tab 1)")
+    assert current_trace.marker.symbol == "diamond"
+    assert list(current_trace.x) == [2.0]
+    assert list(current_trace.y) == [95.5]
+    assert list(current_trace.z) == [0.82]
+
+    bundle = load_3d_universe_bundle(
+        pipeline,
+        optimal_threshold=0.51,
+        data_path=DEFAULT_DATA_PATH,
+        sample_size=60,
+    )
+    assert bundle is not None
+    assert len(bundle["clusters"]) == 4
+    assert bundle["silhouette_score"] > 0.2
+    proj = project_customer_to_universe(
+        pipeline,
+        {
+            "gender": "Female",
+            "SeniorCitizen": 0,
+            "Partner": "No",
+            "Dependents": "No",
+            "tenure": 2,
+            "PhoneService": "Yes",
+            "MultipleLines": "Yes",
+            "InternetService": "Fiber optic",
+            "OnlineSecurity": "No",
+            "OnlineBackup": "No",
+            "DeviceProtection": "No",
+            "TechSupport": "No",
+            "StreamingTV": "Yes",
+            "StreamingMovies": "Yes",
+            "Contract": "Month-to-month",
+            "PaperlessBilling": "Yes",
+            "PaymentMethod": "Electronic check",
+            "MonthlyCharges": 95.5,
+            "TotalCharges": 191.0,
+        },
+        prob=0.82,
+        clustering_artifacts=bundle,
+    )
+    pca_fig = build_3d_universe_figure(
+        bundle["df"],
+        optimal_threshold=0.51,
+        current_customer={"tenure": 2, "MonthlyCharges": 95.5, "Contract": "Month-to-month"},
+        current_prob=0.82,
+        current_risk="High Risk",
+        projection_mode="pca",
+        color_by="cluster",
+        show_cluster_hulls=True,
+        current_projection=proj,
+    )
+    pca_trace = next(t for t in pca_fig.data if t.name == "Current Customer (Tab 1)")
+    assert list(pca_trace.x) == [proj["pc1"]]
+    assert list(pca_trace.y) == [proj["pc2"]]

@@ -16,23 +16,92 @@ import joblib
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import plotly.graph_objects as go
 import shap
 import streamlit as st
 from sklearn.metrics import (
-    average_precision_score,
     confusion_matrix,
     f1_score,
     precision_score,
     recall_score,
-    roc_auc_score,
 )
 
 from src.features import engineer_features
-from src.pipeline import load_and_split_data
+from src.pipeline import (
+    cluster_customer_universe,
+    load_and_split_data,
+    project_customer_to_universe,
+)
 
 MODEL_PATH = Path("models/churn_pipeline.joblib")
 METRICS_PATH = Path("models/metrics.json")
 DATA_PATH = Path("data/raw/WA_Fn-UseC_-Telco-Customer-Churn.csv")
+
+RISK_COLORS = {
+    "Low Risk": "#15803D",
+    "Medium Risk": "#D97706",
+    "High Risk": "#DC2626",
+}
+
+
+def _inject_light_theme_css() -> None:
+    """Apply clean light card and KPI metric styling without purple gradients."""
+    st.markdown(
+        """
+        <style>
+        .stApp {
+            background-color: #F8FAFC;
+            color: #1E293B;
+        }
+        div[data-testid="stMetric"] {
+            background-color: #FFFFFF;
+            border: 1px solid #E2E8F0;
+            border-left: 4px solid #0F766E;
+            border-radius: 10px;
+            padding: 14px 16px;
+            box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
+        }
+        div[data-testid="stMetricLabel"] {
+            color: #475569;
+            font-weight: 600;
+        }
+        div[data-testid="stMetricValue"] {
+            color: #0F172A;
+        }
+        .section-card {
+            background-color: #FFFFFF;
+            border: 1px solid #E2E8F0;
+            border-radius: 12px;
+            padding: 16px 20px;
+            box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
+            margin-bottom: 16px;
+        }
+        .header-subtitle {
+            color: #475569;
+            font-size: 0.95rem;
+            margin-top: -6px;
+            margin-bottom: 14px;
+        }
+        div[data-baseweb="tab-list"] {
+            gap: 8px;
+            border-bottom: 1px solid #E2E8F0;
+        }
+        button[data-baseweb="tab"] {
+            background-color: #F1F5F9;
+            border-radius: 8px 8px 0 0;
+            color: #334155;
+            font-weight: 600;
+            padding: 8px 16px;
+        }
+        button[data-baseweb="tab"][aria-selected="true"] {
+            background-color: #FFFFFF;
+            color: #0F766E;
+            border-top: 2px solid #0F766E;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
 
 
 @st.cache_resource
@@ -48,7 +117,7 @@ def load_metrics(metrics_path: Path = METRICS_PATH) -> dict[str, Any]:
 
 
 @st.cache_resource
-def load_background_matrix(_pipeline: Any, data_path: Path = DATA_PATH, max_rows: int = 200) -> np.ndarray:
+def load_background_matrix(_pipeline: Any, data_path: Path = DATA_PATH, max_rows: int = 100) -> np.ndarray:
     """Create a transformed background sample for SHAP explainers."""
     features_step = _pipeline.named_steps["features"]
     preprocessor = _pipeline.named_steps["preprocessor"]
@@ -70,6 +139,304 @@ def get_held_out_test_predictions(_pipeline: Any, data_path: Path = DATA_PATH) -
     _, X_test, _, y_test = load_and_split_data(data_path=data_path)
     probs = _pipeline.predict_proba(X_test)[:, 1]
     return y_test.to_numpy(), probs
+
+
+@st.cache_resource
+def load_3d_universe_bundle(
+    _pipeline: Any,
+    optimal_threshold: float,
+    data_path: Path = DATA_PATH,
+    sample_size: int = 500,
+) -> dict[str, Any] | None:
+    """Sample customers from raw CSV and fit PCA + K-Means clusters."""
+    if not data_path.exists():
+        return None
+
+    raw_df = pd.read_csv(data_path)
+    if sample_size < len(raw_df):
+        raw_df = raw_df.sample(n=sample_size, random_state=42).reset_index(drop=True)
+
+    return cluster_customer_universe(
+        _pipeline,
+        raw_df,
+        optimal_threshold=optimal_threshold,
+        n_clusters=4,
+        random_state=42,
+    )
+
+
+@st.cache_data
+def load_3d_universe_data(
+    _pipeline: Any,
+    optimal_threshold: float,
+    data_path: Path = DATA_PATH,
+    sample_size: int = 500,
+) -> pd.DataFrame | None:
+    """Sample customers from raw CSV and compute probabilities, tiers, and clusters."""
+    bundle = load_3d_universe_bundle(
+        _pipeline,
+        optimal_threshold=optimal_threshold,
+        data_path=data_path,
+        sample_size=sample_size,
+    )
+    return None if bundle is None else bundle["df"]
+
+
+def build_3d_universe_figure(
+    universe_df: pd.DataFrame,
+    optimal_threshold: float,
+    current_customer: dict[str, Any] | None = None,
+    current_prob: float | None = None,
+    current_risk: str | None = None,
+    projection_mode: str = "business",
+    color_by: str = "cluster",
+    show_cluster_hulls: bool = True,
+    current_projection: dict[str, Any] | None = None,
+) -> go.Figure:
+    """Build an interactive Plotly 3D scatter plot with clusters, hulls, and Tab 1 customer."""
+    fig = go.Figure()
+
+    use_pca = projection_mode == "pca" and {"pc1", "pc2"} <= set(universe_df.columns)
+    x_col = "pc1" if use_pca else "tenure"
+    y_col = "pc2" if use_pca else "MonthlyCharges"
+    x_title = "Behavioral Component 1 (PC1)" if use_pca else "Tenure (Months)"
+    y_title = "Behavioral Component 2 (PC2)" if use_pca else "Monthly Charges ($)"
+
+    has_clusters = {"cluster_id", "cluster_label", "cluster_color"} <= set(universe_df.columns)
+
+    # Translucent 3D cluster envelopes + centroids
+    if show_cluster_hulls and has_clusters and not universe_df.empty:
+        for cid, grp in universe_df.groupby("cluster_id", sort=True):
+            label = str(grp["cluster_label"].iloc[0])
+            color = str(grp["cluster_color"].iloc[0])
+            if len(grp) >= 4:
+                fig.add_trace(
+                    go.Mesh3d(
+                        x=grp[x_col],
+                        y=grp[y_col],
+                        z=grp["churn_probability"],
+                        alphahull=0,
+                        opacity=0.09,
+                        color=color,
+                        name=f"{label} Envelope",
+                        showlegend=False,
+                        hoverinfo="skip",
+                    )
+                )
+            cx = float(grp[x_col].mean())
+            cy = float(grp[y_col].mean())
+            cz = float(grp["churn_probability"].mean())
+            fig.add_trace(
+                go.Scatter3d(
+                    x=[cx],
+                    y=[cy],
+                    z=[cz],
+                    mode="markers+text",
+                    text=[f"C{int(cid) + 1}: {label}"],
+                    textposition="top center",
+                    textfont=dict(size=10, color="#0F172A"),
+                    marker=dict(
+                        symbol="cross",
+                        size=7,
+                        color=color,
+                        line=dict(color="#0F172A", width=1.5),
+                    ),
+                    name=f"Centroid: {label}",
+                    showlegend=False,
+                    hovertemplate=(
+                        f"<b>Cluster {int(cid) + 1}: {label}</b><br>"
+                        f"Customers: {len(grp)}<br>"
+                        f"Avg Tenure: {grp['tenure'].mean():.1f} mo<br>"
+                        f"Avg Monthly: ${grp['MonthlyCharges'].mean():.2f}<br>"
+                        f"Avg Churn Prob: {cz:.1%}<extra>Cluster Centroid</extra>"
+                    ),
+                )
+            )
+
+    if color_by == "cluster" and has_clusters:
+        for _, grp in universe_df.groupby("cluster_id", sort=True):
+            label = str(grp["cluster_label"].iloc[0])
+            color = str(grp["cluster_color"].iloc[0])
+            customdata = np.stack(
+                [
+                    grp["customerID"],
+                    grp["Contract"],
+                    grp["PaymentMethod"],
+                    grp["risk_tier"],
+                    grp["tenure"].round(0).astype(int).astype(str),
+                    grp["MonthlyCharges"].round(2).astype(str),
+                ],
+                axis=-1,
+            )
+            fig.add_trace(
+                go.Scatter3d(
+                    x=grp[x_col],
+                    y=grp[y_col],
+                    z=grp["churn_probability"],
+                    mode="markers",
+                    name=f"{label} ({len(grp)})",
+                    marker=dict(
+                        size=4.5,
+                        color=color,
+                        opacity=0.80,
+                        line=dict(width=0.4, color="#FFFFFF"),
+                    ),
+                    customdata=customdata,
+                    hovertemplate=(
+                        "<b>%{customdata[0]}</b><br>"
+                        "Cluster: " + label + "<br>"
+                        "Risk Tier: %{customdata[3]}<br>"
+                        "Tenure: %{customdata[4]} mo · Monthly: $%{customdata[5]}<br>"
+                        "Churn Probability: %{z:.1%}<br>"
+                        "Contract: %{customdata[1]}<br>"
+                        "Payment: %{customdata[2]}<extra></extra>"
+                    ),
+                )
+            )
+    else:
+        for tier in ("Low Risk", "Medium Risk", "High Risk"):
+            subset = universe_df[universe_df["risk_tier"] == tier]
+            if subset.empty:
+                continue
+            customdata = np.stack(
+                [
+                    subset["customerID"],
+                    subset["Contract"],
+                    subset["PaymentMethod"],
+                    subset["Churn"],
+                ],
+                axis=-1,
+            )
+            fig.add_trace(
+                go.Scatter3d(
+                    x=subset[x_col],
+                    y=subset[y_col],
+                    z=subset["churn_probability"],
+                    mode="markers",
+                    name=f"{tier} ({len(subset)})",
+                    marker=dict(
+                        size=4.5,
+                        color=RISK_COLORS[tier],
+                        opacity=0.76,
+                        line=dict(width=0.4, color="#FFFFFF"),
+                    ),
+                    customdata=customdata,
+                    hovertemplate=(
+                        "<b>%{customdata[0]}</b><br>"
+                        f"{x_title}: %{{x:.2f}}<br>"
+                        f"{y_title}: %{{y:.2f}}<br>"
+                        "Churn Probability: %{z:.1%}<br>"
+                        "Contract: %{customdata[1]}<br>"
+                        "Payment: %{customdata[2]}<br>"
+                        "Actual Churn: %{customdata[3]}<extra>" + tier + "</extra>"
+                    ),
+                )
+            )
+
+    # Cost-optimal threshold decision plane at Z = optimal_threshold
+    x_min = float(universe_df[x_col].min()) if not universe_df.empty else 0.0
+    x_max = float(universe_df[x_col].max()) if not universe_df.empty else 72.0
+    y_min = float(universe_df[y_col].min()) if not universe_df.empty else 18.0
+    y_max = float(universe_df[y_col].max()) if not universe_df.empty else 120.0
+
+    fig.add_trace(
+        go.Surface(
+            x=[x_min, x_max],
+            y=[y_min, y_max],
+            z=[[optimal_threshold, optimal_threshold], [optimal_threshold, optimal_threshold]],
+            showscale=False,
+            opacity=0.14,
+            colorscale=[[0, "#0F766E"], [1, "#0F766E"]],
+            name=f"Threshold ({optimal_threshold:.2f})",
+            hoverinfo="skip",
+        )
+    )
+
+    if current_customer is not None and current_prob is not None:
+        curr_x = (
+            float(current_projection["pc1"])
+            if use_pca and current_projection is not None
+            else float(current_customer["tenure"])
+        )
+        curr_y = (
+            float(current_projection["pc2"])
+            if use_pca and current_projection is not None
+            else float(current_customer["MonthlyCharges"])
+        )
+        cluster_desc = (
+            f"<br>Assigned Cluster: {current_projection['cluster_label']}"
+            if current_projection is not None
+            else ""
+        )
+        fig.add_trace(
+            go.Scatter3d(
+                x=[curr_x],
+                y=[curr_y],
+                z=[float(current_prob)],
+                mode="markers+text",
+                name="Current Customer (Tab 1)",
+                text=["Current Customer"],
+                textposition="top center",
+                marker=dict(
+                    symbol="diamond",
+                    size=10,
+                    color="#0284C7",
+                    opacity=1.0,
+                    line=dict(color="#0F172A", width=2),
+                ),
+                hovertemplate=(
+                    "<b>Current Tab 1 Customer</b><br>"
+                    f"Tenure: {float(current_customer['tenure']):.0f} months<br>"
+                    f"Monthly Charges: ${float(current_customer['MonthlyCharges']):.2f}<br>"
+                    "Churn Probability: %{z:.1%}<br>"
+                    f"Risk Tier: {current_risk or 'N/A'}"
+                    f"{cluster_desc}<br>"
+                    f"Contract: {current_customer.get('Contract', '')}<extra></extra>"
+                ),
+            )
+        )
+
+    fig.update_layout(
+        height=640,
+        margin=dict(l=0, r=0, t=30, b=0),
+        paper_bgcolor="#F8FAFC",
+        font=dict(color="#1E293B"),
+        legend=dict(
+            orientation="h",
+            yanchor="bottom",
+            y=1.01,
+            xanchor="left",
+            x=0.0,
+            bgcolor="rgba(255, 255, 255, 0.92)",
+            bordercolor="#E2E8F0",
+            borderwidth=1,
+        ),
+        scene=dict(
+            bgcolor="#FFFFFF",
+            xaxis=dict(
+                title=x_title,
+                backgroundcolor="#F8FAFC",
+                gridcolor="#E2E8F0",
+                zerolinecolor="#CBD5E1",
+            ),
+            yaxis=dict(
+                title=y_title,
+                backgroundcolor="#F8FAFC",
+                gridcolor="#E2E8F0",
+                zerolinecolor="#CBD5E1",
+            ),
+            zaxis=dict(
+                title="Predicted Churn Probability",
+                range=[0.0, 1.0],
+                tickformat=".0%",
+                backgroundcolor="#F8FAFC",
+                gridcolor="#E2E8F0",
+                zerolinecolor="#CBD5E1",
+            ),
+            camera=dict(eye=dict(x=1.55, y=1.45, z=1.1)),
+        ),
+    )
+    return fig
 
 
 def compute_shap_drivers(
@@ -174,18 +541,26 @@ def classify_risk_and_action(
 def _plot_shap_drivers(drivers_df: pd.DataFrame) -> plt.Figure:
     """Create a horizontal bar chart of top SHAP feature contributions."""
     ordered = drivers_df.sort_values("shap_value", ascending=True)
-    colors = ["#d9534f" if v >= 0 else "#2e8b57" for v in ordered["shap_value"]]
+    colors = ["#DC2626" if v >= 0 else "#15803D" for v in ordered["shap_value"]]
 
     fig, ax = plt.subplots(figsize=(8, 4.5))
+    fig.patch.set_facecolor("#FFFFFF")
+    ax.set_facecolor("#FFFFFF")
     ax.barh(ordered["feature"], ordered["shap_value"], color=colors)
-    ax.axvline(0.0, color="#444444", linewidth=0.9, linestyle="--")
-    ax.set_xlabel("SHAP Contribution (Log-Odds Impact on Churn)")
-    ax.set_title("Top Customer Churn Drivers")
+    ax.axvline(0.0, color="#334155", linewidth=0.9, linestyle="--")
+    ax.set_xlabel("SHAP Contribution (Log-Odds Impact on Churn)", color="#334155")
+    ax.set_title("Top Customer Churn Drivers", color="#0F172A")
+    ax.tick_params(colors="#334155")
+    for spine in ("top", "right"):
+        ax.spines[spine].set_visible(False)
     fig.tight_layout()
     return fig
 
 
-def _render_single_customer_tab(pipeline: Any, optimal_threshold: float) -> None:
+def _render_single_customer_tab(
+    pipeline: Any,
+    optimal_threshold: float,
+) -> tuple[dict[str, Any], float, str]:
     st.subheader("Single Customer Churn Risk & SHAP Drivers")
 
     preset = st.selectbox(
@@ -264,45 +639,46 @@ def _render_single_customer_tab(pipeline: Any, optimal_threshold: float) -> None
             "TotalCharges": 3672.00,
         }
 
-    col1, col2, col3 = st.columns(3)
+    with st.container(border=True):
+        col1, col2, col3 = st.columns(3)
 
-    with col1:
-        st.markdown("**Customer & Account**")
-        gender = st.selectbox("Gender", ["Female", "Male"], index=["Female", "Male"].index(defaults["gender"]))
-        senior = st.selectbox("Senior Citizen", [0, 1], index=defaults["SeniorCitizen"], format_func=lambda x: "Yes" if x == 1 else "No")
-        partner = st.selectbox("Partner", ["No", "Yes"], index=["No", "Yes"].index(defaults["Partner"]))
-        dependents = st.selectbox("Dependents", ["No", "Yes"], index=["No", "Yes"].index(defaults["Dependents"]))
-        tenure = st.slider("Tenure (months)", min_value=0, max_value=72, value=int(defaults["tenure"]))
-        contract_opts = ["Month-to-month", "One year", "Two year"]
-        contract = st.selectbox("Contract", contract_opts, index=contract_opts.index(defaults["Contract"]))
+        with col1:
+            st.markdown("**Customer & Account**")
+            gender = st.selectbox("Gender", ["Female", "Male"], index=["Female", "Male"].index(defaults["gender"]))
+            senior = st.selectbox("Senior Citizen", [0, 1], index=defaults["SeniorCitizen"], format_func=lambda x: "Yes" if x == 1 else "No")
+            partner = st.selectbox("Partner", ["No", "Yes"], index=["No", "Yes"].index(defaults["Partner"]))
+            dependents = st.selectbox("Dependents", ["No", "Yes"], index=["No", "Yes"].index(defaults["Dependents"]))
+            tenure = st.slider("Tenure (months)", min_value=0, max_value=72, value=int(defaults["tenure"]))
+            contract_opts = ["Month-to-month", "One year", "Two year"]
+            contract = st.selectbox("Contract", contract_opts, index=contract_opts.index(defaults["Contract"]))
 
-    with col2:
-        st.markdown("**Phone & Internet Services**")
-        phone = st.selectbox("Phone Service", ["No", "Yes"], index=["No", "Yes"].index(defaults["PhoneService"]))
-        multi_opts = ["No", "Yes", "No phone service"]
-        multiple_lines = st.selectbox("Multiple Lines", multi_opts, index=multi_opts.index(defaults["MultipleLines"]))
-        net_opts = ["DSL", "Fiber optic", "No"]
-        internet = st.selectbox("Internet Service", net_opts, index=net_opts.index(defaults["InternetService"]))
-        addon_opts = ["No", "Yes", "No internet service"]
-        online_security = st.selectbox("Online Security", addon_opts, index=addon_opts.index(defaults["OnlineSecurity"]))
-        online_backup = st.selectbox("Online Backup", addon_opts, index=addon_opts.index(defaults["OnlineBackup"]))
-        device_protection = st.selectbox("Device Protection", addon_opts, index=addon_opts.index(defaults["DeviceProtection"]))
+        with col2:
+            st.markdown("**Phone & Internet Services**")
+            phone = st.selectbox("Phone Service", ["No", "Yes"], index=["No", "Yes"].index(defaults["PhoneService"]))
+            multi_opts = ["No", "Yes", "No phone service"]
+            multiple_lines = st.selectbox("Multiple Lines", multi_opts, index=multi_opts.index(defaults["MultipleLines"]))
+            net_opts = ["DSL", "Fiber optic", "No"]
+            internet = st.selectbox("Internet Service", net_opts, index=net_opts.index(defaults["InternetService"]))
+            addon_opts = ["No", "Yes", "No internet service"]
+            online_security = st.selectbox("Online Security", addon_opts, index=addon_opts.index(defaults["OnlineSecurity"]))
+            online_backup = st.selectbox("Online Backup", addon_opts, index=addon_opts.index(defaults["OnlineBackup"]))
+            device_protection = st.selectbox("Device Protection", addon_opts, index=addon_opts.index(defaults["DeviceProtection"]))
 
-    with col3:
-        st.markdown("**Support, Streaming & Billing**")
-        tech_support = st.selectbox("Tech Support", addon_opts, index=addon_opts.index(defaults["TechSupport"]))
-        streaming_tv = st.selectbox("Streaming TV", addon_opts, index=addon_opts.index(defaults["StreamingTV"]))
-        streaming_movies = st.selectbox("Streaming Movies", addon_opts, index=addon_opts.index(defaults["StreamingMovies"]))
-        paperless = st.selectbox("Paperless Billing", ["No", "Yes"], index=["No", "Yes"].index(defaults["PaperlessBilling"]))
-        pay_opts = [
-            "Electronic check",
-            "Mailed check",
-            "Bank transfer (automatic)",
-            "Credit card (automatic)",
-        ]
-        payment_method = st.selectbox("Payment Method", pay_opts, index=pay_opts.index(defaults["PaymentMethod"]))
-        monthly_charges = st.number_input("Monthly Charges ($)", min_value=0.0, max_value=200.0, value=float(defaults["MonthlyCharges"]), step=1.0)
-        total_charges = st.number_input("Total Charges ($)", min_value=0.0, max_value=15000.0, value=float(defaults["TotalCharges"]), step=10.0)
+        with col3:
+            st.markdown("**Support, Streaming & Billing**")
+            tech_support = st.selectbox("Tech Support", addon_opts, index=addon_opts.index(defaults["TechSupport"]))
+            streaming_tv = st.selectbox("Streaming TV", addon_opts, index=addon_opts.index(defaults["StreamingTV"]))
+            streaming_movies = st.selectbox("Streaming Movies", addon_opts, index=addon_opts.index(defaults["StreamingMovies"]))
+            paperless = st.selectbox("Paperless Billing", ["No", "Yes"], index=["No", "Yes"].index(defaults["PaperlessBilling"]))
+            pay_opts = [
+                "Electronic check",
+                "Mailed check",
+                "Bank transfer (automatic)",
+                "Credit card (automatic)",
+            ]
+            payment_method = st.selectbox("Payment Method", pay_opts, index=pay_opts.index(defaults["PaymentMethod"]))
+            monthly_charges = st.number_input("Monthly Charges ($)", min_value=0.0, max_value=200.0, value=float(defaults["MonthlyCharges"]), step=1.0)
+            total_charges = st.number_input("Total Charges ($)", min_value=0.0, max_value=15000.0, value=float(defaults["TotalCharges"]), step=10.0)
 
     customer_record = {
         "gender": gender,
@@ -331,7 +707,6 @@ def _render_single_customer_tab(pipeline: Any, optimal_threshold: float) -> None
     risk_level, action = classify_risk_and_action(prob, optimal_threshold, customer_record)
     engineered = engineer_features(input_df).iloc[0]
 
-    st.divider()
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Churn Probability", f"{prob:.1%}")
     m2.metric("Risk Level", risk_level)
@@ -357,17 +732,19 @@ def _render_single_customer_tab(pipeline: Any, optimal_threshold: float) -> None
 
     clf_name = type(pipeline.named_steps["classifier"]).__name__
     explainer_name = "LinearExplainer" if hasattr(pipeline.named_steps["classifier"], "coef_") else "TreeExplainer"
-    st.markdown(f"**SHAP Feature Contributions** (`{explainer_name}` for `{clf_name}`)")
+    with st.container(border=True):
+        st.markdown(f"**SHAP Feature Contributions** (`{explainer_name}` for `{clf_name}`)")
+        chart_col, table_col = st.columns([3, 2])
+        with chart_col:
+            fig = _plot_shap_drivers(drivers_df)
+            st.pyplot(fig)
+            plt.close(fig)
+        with table_col:
+            display_drivers = drivers_df[["feature", "shap_value", "effect"]].copy()
+            display_drivers["shap_value"] = display_drivers["shap_value"].round(4)
+            st.dataframe(display_drivers, width="stretch", hide_index=True)
 
-    chart_col, table_col = st.columns([3, 2])
-    with chart_col:
-        fig = _plot_shap_drivers(drivers_df)
-        st.pyplot(fig)
-        plt.close(fig)
-    with table_col:
-        display_drivers = drivers_df[["feature", "shap_value", "effect"]].copy()
-        display_drivers["shap_value"] = display_drivers["shap_value"].round(4)
-        st.dataframe(display_drivers, width="stretch", hide_index=True)
+    return customer_record, prob, risk_level
 
 
 def _render_batch_csv_tab(pipeline: Any, optimal_threshold: float) -> None:
@@ -377,19 +754,20 @@ def _render_batch_csv_tab(pipeline: Any, optimal_threshold: float) -> None:
         "(optional `customerID` is preserved; `Churn` is ignored if present)."
     )
 
-    uploaded = st.file_uploader("Upload customer CSV", type=["csv"])
-    use_sample = False
-    if uploaded is None and DATA_PATH.exists():
-        use_sample = st.checkbox("Preview using 50 sample rows from data/raw/WA_Fn-UseC_-Telco-Customer-Churn.csv")
+    with st.container(border=True):
+        uploaded = st.file_uploader("Upload customer CSV", type=["csv"])
+        use_sample = False
+        if uploaded is None and DATA_PATH.exists():
+            use_sample = st.checkbox("Preview using 50 sample rows from data/raw/WA_Fn-UseC_-Telco-Customer-Churn.csv")
 
-    batch_threshold = st.slider(
-        "Batch Churn Flag Threshold",
-        min_value=0.05,
-        max_value=0.95,
-        value=float(optimal_threshold),
-        step=0.01,
-        key="batch_threshold",
-    )
+        batch_threshold = st.slider(
+            "Batch Churn Flag Threshold",
+            min_value=0.05,
+            max_value=0.95,
+            value=float(optimal_threshold),
+            step=0.01,
+            key="batch_threshold",
+        )
 
     df_raw: pd.DataFrame | None = None
     if uploaded is not None:
@@ -431,11 +809,12 @@ def _render_batch_csv_tab(pipeline: Any, optimal_threshold: float) -> None:
     c3.metric("Avg Churn Probability", f"{probs.mean():.1%}")
     c4.metric("Estimated Offer Budget (@ $15)", f"${flagged * 15:,.2f}")
 
-    st.dataframe(
-        results.sort_values("churn_probability", ascending=False).head(100),
-        width="stretch",
-        hide_index=True,
-    )
+    with st.container(border=True):
+        st.dataframe(
+            results.sort_values("churn_probability", ascending=False).head(100),
+            width="stretch",
+            hide_index=True,
+        )
 
     csv_bytes = results.to_csv(index=False).encode("utf-8")
     st.download_button(
@@ -453,10 +832,13 @@ def _render_metrics_simulator_tab(
     st.subheader("Model Metrics & Interactive Business Cost Threshold Simulator")
 
     st.markdown(
-        f"**Selected Production Model:** `{metrics['selected_model']}` "
-        f"| **Optimal Threshold:** `{metrics['optimal_threshold']:.2f}` "
-        f"| **Train / Test Split:** `{metrics['split']['train_rows']:,}` / `{metrics['split']['test_rows']:,}` "
-        f"(Stratified 80/20)"
+        f"<div class='section-card'>"
+        f"<strong>Selected Production Model:</strong> <code>{metrics['selected_model']}</code> &nbsp;|&nbsp; "
+        f"<strong>Optimal Threshold:</strong> <code>{metrics['optimal_threshold']:.2f}</code> &nbsp;|&nbsp; "
+        f"<strong>Train / Test Split:</strong> <code>{metrics['split']['train_rows']:,}</code> / "
+        f"<code>{metrics['split']['test_rows']:,}</code> (Stratified 80/20)"
+        f"</div>",
+        unsafe_allow_html=True,
     )
 
     k1, k2, k3, k4, k5 = st.columns(5)
@@ -502,38 +884,40 @@ def _render_metrics_simulator_tab(
 
     t1, t2 = st.columns(2)
     with t1:
-        st.markdown("**5-Fold Stratified CV Comparison (Training Split)**")
-        st.dataframe(pd.DataFrame(cv_rows), width="stretch", hide_index=True)
+        with st.container(border=True):
+            st.markdown("**5-Fold Stratified CV Comparison (Training Split)**")
+            st.dataframe(pd.DataFrame(cv_rows), width="stretch", hide_index=True)
     with t2:
-        st.markdown("**Held-Out Test Set Comparison (20% Split)**")
-        st.dataframe(pd.DataFrame(test_rows), width="stretch", hide_index=True)
+        with st.container(border=True):
+            st.markdown("**Held-Out Test Set Comparison (20% Split)**")
+            st.dataframe(pd.DataFrame(test_rows), width="stretch", hide_index=True)
 
-    st.divider()
     st.markdown("### Interactive Business Cost Threshold Simulator (Held-Out Test Set)")
 
-    s1, s2, s3 = st.columns(3)
-    sim_threshold = s1.slider(
-        "Decision Threshold",
-        min_value=0.05,
-        max_value=0.95,
-        value=float(metrics["optimal_threshold"]),
-        step=0.01,
-        key="sim_threshold",
-    )
-    missed_cost = s2.number_input(
-        "Missed Churner Cost (FN, $)",
-        min_value=1.0,
-        max_value=500.0,
-        value=float(metrics["cost_matrix"]["missed_churner_cost"]),
-        step=5.0,
-    )
-    offer_cost = s3.number_input(
-        "Retention Offer Cost (TP + FP, $)",
-        min_value=1.0,
-        max_value=200.0,
-        value=float(metrics["cost_matrix"]["retention_offer_cost"]),
-        step=1.0,
-    )
+    with st.container(border=True):
+        s1, s2, s3 = st.columns(3)
+        sim_threshold = s1.slider(
+            "Decision Threshold",
+            min_value=0.05,
+            max_value=0.95,
+            value=float(metrics["optimal_threshold"]),
+            step=0.01,
+            key="sim_threshold",
+        )
+        missed_cost = s2.number_input(
+            "Missed Churner Cost (FN, $)",
+            min_value=1.0,
+            max_value=500.0,
+            value=float(metrics["cost_matrix"]["missed_churner_cost"]),
+            step=5.0,
+        )
+        offer_cost = s3.number_input(
+            "Retention Offer Cost (TP + FP, $)",
+            min_value=1.0,
+            max_value=200.0,
+            value=float(metrics["cost_matrix"]["retention_offer_cost"]),
+            step=1.0,
+        )
 
     test_data = get_held_out_test_predictions(pipeline)
     if test_data is None:
@@ -573,28 +957,161 @@ def _render_metrics_simulator_tab(
     best_grid_t = float(thresholds_grid[min_idx])
     best_grid_cost = float(costs[min_idx])
 
-    fig, ax = plt.subplots(figsize=(8.5, 3.8))
-    ax.plot(thresholds_grid, costs, color="#1f77b4", linewidth=2, label="Total Business Cost ($)")
-    ax.axvline(sim_threshold, color="#d9534f", linestyle="--", linewidth=1.5, label=f"Selected ({sim_threshold:.2f}: ${total_cost:,.0f})")
-    ax.axvline(best_grid_t, color="#2e8b57", linestyle=":", linewidth=1.8, label=f"Test Min ({best_grid_t:.2f}: ${best_grid_cost:,.0f})")
-    ax.set_xlabel("Classification Probability Threshold")
-    ax.set_ylabel("Total Cost on Held-Out Test Set ($)")
-    ax.set_title(f"Business Cost Curve (Missed Churner = ${missed_cost:.0f}, Offer = ${offer_cost:.0f})")
-    ax.legend()
-    ax.grid(alpha=0.25)
-    fig.tight_layout()
-    st.pyplot(fig)
-    plt.close(fig)
+    with st.container(border=True):
+        fig, ax = plt.subplots(figsize=(8.5, 3.8))
+        fig.patch.set_facecolor("#FFFFFF")
+        ax.set_facecolor("#FFFFFF")
+        ax.plot(thresholds_grid, costs, color="#0284C7", linewidth=2.2, label="Total Business Cost ($)")
+        ax.axvline(sim_threshold, color="#DC2626", linestyle="--", linewidth=1.6, label=f"Selected ({sim_threshold:.2f}: ${total_cost:,.0f})")
+        ax.axvline(best_grid_t, color="#0F766E", linestyle=":", linewidth=2.0, label=f"Test Min ({best_grid_t:.2f}: ${best_grid_cost:,.0f})")
+        ax.set_xlabel("Classification Probability Threshold", color="#334155")
+        ax.set_ylabel("Total Cost on Held-Out Test Set ($)", color="#334155")
+        ax.set_title(f"Business Cost Curve (Missed Churner = ${missed_cost:.0f}, Offer = ${offer_cost:.0f})", color="#0F172A")
+        ax.legend()
+        ax.grid(alpha=0.25, color="#CBD5E1")
+        fig.tight_layout()
+        st.pyplot(fig)
+        plt.close(fig)
+
+
+def _render_3d_universe_tab(
+    pipeline: Any,
+    optimal_threshold: float,
+    current_customer: dict[str, Any],
+    current_prob: float,
+    current_risk: str,
+) -> None:
+    st.subheader("3D Customer Risk Universe")
+    st.write(
+        "Customers are segmented into real **K-Means behavioral clusters** and projected in 3D. "
+        "Switch between **Clustered Behavioral Space (PCA + K-Means)** for tight cluster separation "
+        "or **Tenure × Monthly Charges × Churn Risk**. The blue diamond marks your live Tab 1 customer."
+    )
+
+    if not DATA_PATH.exists():
+        st.warning(f"Dataset not found at `{DATA_PATH}`; unable to populate 3D Risk Universe.")
+        return
+
+    with st.container(border=True):
+        c1, c2, c3 = st.columns(3)
+        projection_label = c1.radio(
+            "3D Projection Space",
+            [
+                "Clustered Behavioral Space (PCA + K-Means)",
+                "Business Axes (Tenure × Monthly Charges × Risk)",
+            ],
+            index=0,
+        )
+        color_label = c2.radio(
+            "Color Points By",
+            ["K-Means Customer Clusters", "Risk Tier (Low / Medium / High)"],
+            index=0,
+        )
+        show_hulls = c3.checkbox(
+            "Show 3D Cluster Envelopes & Centroids",
+            value=True,
+        )
+        sample_choice = c3.selectbox(
+            "Customers Plotted",
+            [250, 500, 1000, 2500, 7043],
+            index=1,
+            format_func=lambda n: "All 7,043 Customers" if n == 7043 else f"{n:,} Sampled Customers",
+        )
+
+        f1, f2 = st.columns(2)
+        contract_filter = f1.multiselect(
+            "Filter Contract Type",
+            ["Month-to-month", "One year", "Two year"],
+            default=["Month-to-month", "One year", "Two year"],
+        )
+        risk_filter = f2.multiselect(
+            "Filter Risk Tier",
+            ["High Risk", "Medium Risk", "Low Risk"],
+            default=["High Risk", "Medium Risk", "Low Risk"],
+        )
+
+    bundle = load_3d_universe_bundle(
+        pipeline,
+        optimal_threshold=optimal_threshold,
+        data_path=DATA_PATH,
+        sample_size=int(sample_choice),
+    )
+    if bundle is None or bundle["df"].empty:
+        st.info("No customer records available to display.")
+        return
+
+    universe_df = bundle["df"]
+    filtered_df = universe_df[
+        universe_df["Contract"].isin(contract_filter)
+        & universe_df["risk_tier"].isin(risk_filter)
+    ].reset_index(drop=True)
+
+    current_proj = project_customer_to_universe(
+        pipeline,
+        current_customer,
+        current_prob,
+        bundle,
+    )
+
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Customers Plotted", f"{len(filtered_df):,}")
+    k2.metric("Cluster Silhouette Score", f"{bundle['silhouette_score']:.3f}")
+    k3.metric("Tab 1 Assigned Cluster", current_proj["cluster_label"])
+    k4.metric("Tab 1 Customer Risk", f"{current_prob:.1%} ({current_risk})")
+
+    projection_mode = "pca" if projection_label.startswith("Clustered") else "business"
+    color_by = "cluster" if color_label.startswith("K-Means") else "risk"
+
+    fig = build_3d_universe_figure(
+        filtered_df,
+        optimal_threshold=optimal_threshold,
+        current_customer=current_customer,
+        current_prob=current_prob,
+        current_risk=current_risk,
+        projection_mode=projection_mode,
+        color_by=color_by,
+        show_cluster_hulls=show_hulls,
+        current_projection=current_proj,
+    )
+    with st.container(border=True):
+        st.plotly_chart(fig, width="stretch")
+
+    with st.container(border=True):
+        st.markdown("**Discovered Customer Clusters (Real K-Means Centroids)**")
+        cluster_rows = []
+        for c in bundle["clusters"]:
+            cluster_rows.append(
+                {
+                    "Cluster": f"C{c['cluster_id'] + 1}: {c['label']}",
+                    "Customers": c["count"],
+                    "Avg Tenure (mo)": c["mean_tenure"],
+                    "Avg Monthly ($)": f"${c['mean_monthly_charges']:.2f}",
+                    "Avg Predicted Churn": f"{c['mean_probability']:.1%}",
+                    "Actual Churn Rate": (
+                        f"{c['actual_churn_rate']:.1%}"
+                        if c["actual_churn_rate"] is not None
+                        else "—"
+                    ),
+                }
+            )
+        st.dataframe(pd.DataFrame(cluster_rows), width="stretch", hide_index=True)
 
 
 def main() -> None:
     """Render the Telco Customer Churn Streamlit application."""
     st.set_page_config(
-        page_title="Telco Customer Churn & Retention Optimizer",
-        page_icon="📉",
+        page_title="Telco Customer Churn & Retention Intelligence",
+        page_icon="📊",
         layout="wide",
     )
-    st.title("Telco Customer Churn Prediction & Retention Optimizer")
+    _inject_light_theme_css()
+
+    st.title("Telco Customer Churn & Retention Intelligence")
+    st.markdown(
+        "<p class='header-subtitle'>Cost-calibrated churn prediction, SHAP explainability, "
+        "retention threshold optimization, and interactive 3D risk exploration.</p>",
+        unsafe_allow_html=True,
+    )
 
     if not MODEL_PATH.exists() or not METRICS_PATH.exists():
         st.error(
@@ -607,20 +1124,31 @@ def main() -> None:
     metrics = load_metrics(METRICS_PATH)
     optimal_threshold = float(metrics["optimal_threshold"])
 
-    tab1, tab2, tab3 = st.tabs(
+    tab1, tab2, tab3, tab4 = st.tabs(
         [
             "1. Single Customer Churn Risk & Drivers",
             "2. Batch CSV Upload & Predictions",
             "3. Model Metrics & Cost Simulator",
+            "4. 3D Risk Universe",
         ]
     )
 
     with tab1:
-        _render_single_customer_tab(pipeline, optimal_threshold)
+        current_customer, current_prob, current_risk = _render_single_customer_tab(
+            pipeline, optimal_threshold
+        )
     with tab2:
         _render_batch_csv_tab(pipeline, optimal_threshold)
     with tab3:
         _render_metrics_simulator_tab(pipeline, metrics)
+    with tab4:
+        _render_3d_universe_tab(
+            pipeline,
+            optimal_threshold=optimal_threshold,
+            current_customer=current_customer,
+            current_prob=current_prob,
+            current_risk=current_risk,
+        )
 
 
 if __name__ == "__main__":
